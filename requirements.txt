@@ -1,0 +1,7 @@
+yfinance
+gspread
+google-auth
+python-telegram-bot
+numpy
+pandas
+requests
