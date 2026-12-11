@@ -10,6 +10,8 @@
 #    - TELEGRAM_TOKEN
 #    - SPREADSHEET_ID
 #    - GOOGLE_CREDENTIALS (isi dengan isi JSON key, satu baris)
+#    SPREADSHEET_ID & GOOGLE_CREDENTIALS sekarang OPSIONAL: kalau kosong
+#    atau tidak valid, bot tetap jalan dan hasil hanya dikirim ke Telegram.
 # ============================================================
 
 import os
@@ -27,10 +29,23 @@ from datetime import datetime, timezone, timedelta
 
 # ── KONFIGURASI ─────────────────────────────────────────────
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
-GOOGLE_CREDS   = json.loads(os.environ["GOOGLE_CREDENTIALS"])
+SPREADSHEET_ID = os.environ.get("SPREADSHEET_ID", "").strip()
 WIB            = timezone(timedelta(hours=7))
 SHEET_HASIL    = "Hasil Screener"
+HISTORY_PERIOD = "5y"   # cukup panjang untuk MA200 + backtest golden cross
+
+def _load_google_creds():
+    raw = os.environ.get("GOOGLE_CREDENTIALS", "").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        print(f"GOOGLE_CREDENTIALS tidak valid, Sheets dimatikan: {e}")
+        return None
+
+GOOGLE_CREDS   = _load_google_creds()
+SHEETS_ENABLED = bool(SPREADSHEET_ID and GOOGLE_CREDS)
 
 # ── GOOGLE SHEETS ───────────────────────────────────────────
 def get_sheets_client():
@@ -39,9 +54,9 @@ def get_sheets_client():
     return gspread.authorize(creds)
 
 # ── HELPER ──────────────────────────────────────────────────
-def get_ohlcv(ticker, days=300):
+def get_ohlcv(ticker, period=HISTORY_PERIOD):
     try:
-        df = yf.download(f"{ticker}.JK", period=f"{days}d", interval="1d",
+        df = yf.download(f"{ticker}.JK", period=period, interval="1d",
                          progress=False, auto_adjust=True)
         if df.empty or len(df) < 10: return None
         if isinstance(df.columns, pd.MultiIndex):
@@ -49,9 +64,23 @@ def get_ohlcv(ticker, days=300):
         df = df[['Open','High','Low','Close','Volume']].copy()
         df.dropna(inplace=True)
         df.reset_index(drop=True, inplace=True)
-        return df
-    except:
+        return add_indicators(df)
+    except Exception as e:
+        print(f"Gagal ambil data {ticker}: {e}")
         return None
+
+def add_indicators(df):
+    # Stochastic slow (14, 3, 3)
+    low14  = df['Low'].rolling(14).min()
+    high14 = df['High'].rolling(14).max()
+    rng    = (high14 - low14).replace(0, np.nan)
+    raw_k  = 100 * (df['Close'] - low14) / rng
+    df['StochK'] = raw_k.rolling(3).mean()
+    df['StochD'] = df['StochK'].rolling(3).mean()
+    # Moving average untuk golden cross
+    df['MA50']  = df['Close'].rolling(50).mean()
+    df['MA200'] = df['Close'].rolling(200).mean()
+    return df
 
 def vol_ma(df, i, w):
     return df['Volume'].iloc[max(0,i-w):i].mean()
@@ -60,39 +89,66 @@ def close_range_pct(df, i):
     h,l,c = df['High'].iloc[i], df['Low'].iloc[i], df['Close'].iloc[i]
     return (c-l)/(h-l) if (h-l)>0 else 0
 
+def stoch_oversold_cross(df, i, level=20):
+    # %K memotong ke atas %D saat keduanya masih di zona oversold
+    k0, d0 = df['StochK'].iloc[i-1], df['StochD'].iloc[i-1]
+    k1, d1 = df['StochK'].iloc[i],   df['StochD'].iloc[i]
+    if any(pd.isna(x) for x in (k0, d0, k1, d1)): return False
+    return k0 <= d0 and k1 > d1 and k0 < level and d0 < level
+
+def golden_cross(df, i):
+    # MA50 memotong ke atas MA200
+    a0, b0 = df['MA50'].iloc[i-1], df['MA200'].iloc[i-1]
+    a1, b1 = df['MA50'].iloc[i],   df['MA200'].iloc[i]
+    if any(pd.isna(x) for x in (a0, b0, a1, b1)): return False
+    return a0 <= b0 and a1 > b1
+
+def max_high_ahead(df, i, n):
+    # harga tertinggi dalam n hari bursa setelah hari sinyal
+    return df['High'].iloc[i+1:i+1+n].max()
+
 # ── STRATEGI ────────────────────────────────────────────────
+# Format: nama: (kondisi_sinyal, target_sukses, horizon_hari, minimal_sampel)
+# horizon = berapa hari ke depan yang dibutuhkan target (0 = hari yang sama)
 STRATEGIES = {
     "BSJP": (
         lambda df,i: i>=1 and df['High'].iloc[i]>=df['Close'].iloc[i-1]*1.10,
-        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.02
+        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.02,
+        1, 5
     ),
     "Gap Open": (
         lambda df,i: i>=1 and df['Open'].iloc[i]>=df['Close'].iloc[i-1]*1.05,
-        lambda df,i: df['High'].iloc[i]>=df['Open'].iloc[i]*1.10
+        lambda df,i: df['High'].iloc[i]>=df['Open'].iloc[i]*1.10,
+        0, 5
     ),
     "ARA Hunter": (
         lambda df,i: i>=200 and df['Volume'].iloc[i]>=2*vol_ma(df,i,200) and
                      0<=(df['Close'].iloc[i]/df['Close'].iloc[i-1]-1)*100<=3,
-        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.10
+        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.10,
+        1, 5
     ),
     "Open Low Momentum": (
         lambda df,i: i>=20 and
                      abs(df['Open'].iloc[i]-df['Low'].iloc[i])/df['Low'].iloc[i]<0.002 and
                      df['Volume'].iloc[i]>=vol_ma(df,i,20),
-        lambda df,i: df['Close'].iloc[i]>=df['Open'].iloc[i]*1.05
+        lambda df,i: df['Close'].iloc[i]>=df['Open'].iloc[i]*1.05,
+        0, 5
     ),
     "Close Near High": (
         lambda df,i: close_range_pct(df,i)>=0.90,
-        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.05
+        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.05,
+        1, 5
     ),
     "Volume Breakout": (
         lambda df,i: i>=20 and df['Volume'].iloc[i]>=3*vol_ma(df,i,20),
-        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.07
+        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.07,
+        1, 5
     ),
     "Shakeout Reversal": (
         lambda df,i: i>=1 and df['Low'].iloc[i]<df['Low'].iloc[i-1] and
                      df['Close'].iloc[i]>df['Close'].iloc[i-1],
-        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.05
+        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.05,
+        1, 5
     ),
     "Range Compression": (
         lambda df,i: i>=20 and
@@ -100,13 +156,30 @@ STRATEGIES = {
                      0.5*np.mean([df['High'].iloc[j]-df['Low'].iloc[j]
                                   for j in range(max(0,i-20),i)]) and
                      df['Volume'].iloc[i]>=1.5*vol_ma(df,i,20),
-        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.07
+        lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.07,
+        1, 5
+    ),
+    # Sinyal: Stochastic (14,3,3) %K cross up %D di bawah 20.
+    # Sukses: high dalam 5 hari bursa ke depan >= close sinyal +5%.
+    "Stoch Oversold": (
+        lambda df,i: i>=1 and stoch_oversold_cross(df,i),
+        lambda df,i: max_high_ahead(df,i,5)>=df['Close'].iloc[i]*1.05,
+        5, 5
+    ),
+    # Sinyal: MA50 cross up MA200.
+    # Sukses: high dalam 20 hari bursa ke depan >= close sinyal +10%.
+    # Golden cross jarang terjadi, jadi minimal sampel diturunkan ke 2.
+    "Golden Cross": (
+        lambda df,i: i>=1 and golden_cross(df,i),
+        lambda df,i: max_high_ahead(df,i,20)>=df['Close'].iloc[i]*1.10,
+        20, 2
     ),
 }
 
-def backtest(df, cond_fn, target_fn):
+def backtest(df, cond_fn, target_fn, horizon=1):
+    # hanya hitung sinyal yang sudah punya cukup data ke depan
     hits = success = 0
-    for i in range(200, len(df)-1):
+    for i in range(200, len(df)-max(horizon,1)):
         try:
             if cond_fn(df,i):
                 hits += 1
@@ -116,7 +189,7 @@ def backtest(df, cond_fn, target_fn):
 
 def check_today(df, cond_fn):
     try: return cond_fn(df, len(df)-1)
-    except: return False
+    except Exception: return False
 
 # ── AUTO TICKER ─────────────────────────────────────────────
 LQ45 = [
@@ -131,7 +204,7 @@ def build_ticker_list():
     qualified = []
     for ticker in LQ45:
         try:
-            df = get_ohlcv(ticker, 25)
+            df = get_ohlcv(ticker, "1mo")
             if df is None or len(df) < 5: continue
             vol_today = df['Volume'].iloc[-1]
             vol_avg   = df['Volume'].iloc[-21:-1].mean()
@@ -142,7 +215,7 @@ def build_ticker_list():
     gainers = []
     for ticker in qualified:
         try:
-            df = get_ohlcv(ticker, 3)
+            df = get_ohlcv(ticker, "1mo")
             if df is None or len(df) < 2: continue
             gain = (df['Close'].iloc[-1]/df['Close'].iloc[-2]-1)*100
             if gain >= 3.0: gainers.append(ticker)
@@ -157,16 +230,16 @@ def run_screener():
     results = []
 
     for ticker in tickers:
-        df = get_ohlcv(ticker, 300)
+        df = get_ohlcv(ticker)
         if df is None: continue
-        for name, (cond, target) in STRATEGIES.items():
+        for name, (cond, target, horizon, min_sample) in STRATEGIES.items():
             if check_today(df, cond):
-                hits, success, wr = backtest(df, cond, target)
-                if hits >= 5:
+                hits, success, wr = backtest(df, cond, target, horizon)
+                if hits >= min_sample:
                     results.append({
                         'Ticker'  : ticker,
                         'Strategi': name,
-                        'Win Rate': f"{wr}%",
+                        'Win Rate': wr,
                         'Hit'     : success,
                         'Sample'  : hits,
                         'Tanggal' : datetime.now(WIB).strftime('%d/%m/%Y'),
@@ -176,7 +249,13 @@ def run_screener():
     if not df_result.empty:
         df_result = df_result.sort_values('Win Rate', ascending=False)
 
-    # Simpan ke Sheets
+    # Simpan ke Sheets (opsional)
+    if SHEETS_ENABLED:
+        save_to_sheets(df_result)
+
+    return df_result, tickers
+
+def save_to_sheets(df_result):
     try:
         gc = get_sheets_client()
         sh = gc.open_by_key(SPREADSHEET_ID)
@@ -187,14 +266,15 @@ def run_screener():
             ws = sh.add_worksheet(title=SHEET_HASIL, rows=500, cols=10)
 
         if df_result.empty:
-            ws.update('A1', [["Tidak ada sinyal hari ini."]])
+            ws.update(range_name='A1', values=[["Tidak ada sinyal hari ini."]])
         else:
-            ws.update('A1', [list(df_result.columns)] + df_result.values.tolist())
+            out = df_result.copy()
+            out['Win Rate'] = out['Win Rate'].map(lambda x: f"{x}%")
+            ws.update(range_name='A1',
+                      values=[list(out.columns)] + out.values.tolist())
             ws.format('A1:F1', {'textFormat': {'bold': True}})
     except Exception as e:
         print(f"Sheets error: {e}")
-
-    return df_result, tickers
 
 # ── FORMAT PESAN TELEGRAM ────────────────────────────────────
 def format_message(df_result, tickers):
@@ -208,19 +288,34 @@ def format_message(df_result, tickers):
 
     for _, row in df_result.iterrows():
         msg += f"*{row['Ticker']}* — {row['Strategi']}\n"
-        msg += f"  Win Rate: {row['Win Rate']} ({row['Hit']}/{row['Sample']})\n\n"
+        msg += f"  Win Rate: {row['Win Rate']}% ({row['Hit']}/{row['Sample']})\n\n"
 
-    msg += f"📝 Detail → [Buka Sheets](https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID})"
+    if SHEETS_ENABLED:
+        msg += f"📝 Detail → [Buka Sheets](https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID})"
     return msg
+
+def split_message(msg, limit=4000):
+    # Telegram menolak pesan > 4096 karakter; potong per blok saham
+    chunks, cur = [], ""
+    for block in msg.split("\n\n"):
+        if cur and len(cur) + len(block) + 2 > limit:
+            chunks.append(cur)
+            cur = block
+        else:
+            cur = f"{cur}\n\n{block}" if cur else block
+    if cur: chunks.append(cur)
+    return chunks
 
 # ── TELEGRAM HANDLER ────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("⏳ Screener sedang jalan... (~3-5 menit)")
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         df_result, tickers = await loop.run_in_executor(None, run_screener)
         msg = format_message(df_result, tickers)
-        await update.message.reply_text(msg, parse_mode="Markdown")
+        for chunk in split_message(msg):
+            await update.message.reply_text(chunk, parse_mode="Markdown",
+                                            disable_web_page_preview=True)
     except Exception as e:
         await update.message.reply_text(f"❌ Error: {str(e)}")
 
