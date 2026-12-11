@@ -32,6 +32,7 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 SPREADSHEET_ID = os.environ.get("SPREADSHEET_ID", "").strip()
 WIB            = timezone(timedelta(hours=7))
 SHEET_HASIL    = "Hasil Screener"
+SHEET_SWING    = "Hasil Swing"
 HISTORY_PERIOD = "5y"   # cukup panjang untuk MA200 + backtest golden cross
 
 def _load_google_creds():
@@ -80,6 +81,11 @@ def add_indicators(df):
     # Moving average untuk golden cross
     df['MA50']  = df['Close'].rolling(50).mean()
     df['MA200'] = df['Close'].rolling(200).mean()
+    # MACD (12, 26, 9)
+    ema12 = df['Close'].ewm(span=12, adjust=False).mean()
+    ema26 = df['Close'].ewm(span=26, adjust=False).mean()
+    df['MACD']       = ema12 - ema26
+    df['MACDSignal'] = df['MACD'].ewm(span=9, adjust=False).mean()
     return df
 
 def vol_ma(df, i, w):
@@ -103,11 +109,18 @@ def golden_cross(df, i):
     if any(pd.isna(x) for x in (a0, b0, a1, b1)): return False
     return a0 <= b0 and a1 > b1
 
+def buy_on_weakness(df, i):
+    # Tren naik (MA50 di atas MA200) + MACD di atas 0
+    # + pemicu: Stochastic cross up dari zona oversold
+    ma50, ma200, macd = df['MA50'].iloc[i], df['MA200'].iloc[i], df['MACD'].iloc[i]
+    if any(pd.isna(x) for x in (ma50, ma200, macd)): return False
+    return ma50 > ma200 and macd > 0 and stoch_oversold_cross(df, i)
+
 def max_high_ahead(df, i, n):
     # harga tertinggi dalam n hari bursa setelah hari sinyal
     return df['High'].iloc[i+1:i+1+n].max()
 
-# ── STRATEGI ────────────────────────────────────────────────
+# ── STRATEGI MOMENTUM HARIAN (/start) ─────────────────────
 # Format: nama: (kondisi_sinyal, target_sukses, horizon_hari, minimal_sampel)
 # horizon = berapa hari ke depan yang dibutuhkan target (0 = hari yang sama)
 STRATEGIES = {
@@ -159,6 +172,12 @@ STRATEGIES = {
         lambda df,i: i+1<len(df) and df['High'].iloc[i+1]>=df['Close'].iloc[i]*1.07,
         1, 5
     ),
+}
+
+# ── STRATEGI SWING (/swing) ─────────────────────────────────
+# Memeriksa seluruh LQ45 tanpa filter momentum, karena saham yang
+# sedang koreksi justru tidak lolos filter "naik 3% + volume 2x".
+SWING_STRATEGIES = {
     # Sinyal: Stochastic (14,3,3) %K cross up %D di bawah 20.
     # Sukses: high dalam 5 hari bursa ke depan >= close sinyal +5%.
     "Stoch Oversold": (
@@ -173,6 +192,14 @@ STRATEGIES = {
         lambda df,i: i>=1 and golden_cross(df,i),
         lambda df,i: max_high_ahead(df,i,20)>=df['Close'].iloc[i]*1.10,
         20, 2
+    ),
+    # Sinyal: MA50 > MA200 (tren naik) + MACD > 0 + Stochastic cross up
+    #         dari bawah 20 (koreksi selesai, mulai berbalik).
+    # Sukses: high dalam 10 hari bursa ke depan >= close sinyal +7%.
+    "Buy on Weakness": (
+        lambda df,i: i>=1 and buy_on_weakness(df,i),
+        lambda df,i: max_high_ahead(df,i,10)>=df['Close'].iloc[i]*1.07,
+        10, 3
     ),
 }
 
@@ -226,13 +253,20 @@ def build_ticker_list():
 
 # ── CORE SCREENER ────────────────────────────────────────────
 def run_screener():
-    tickers = build_ticker_list()
+    # Momentum harian: universe hasil filter volume & gainer
+    return screen(build_ticker_list(), STRATEGIES, SHEET_HASIL)
+
+def run_swing():
+    # Swing: seluruh LQ45 tanpa filter momentum
+    return screen(LQ45, SWING_STRATEGIES, SHEET_SWING)
+
+def screen(tickers, strategies, sheet_name):
     results = []
 
     for ticker in tickers:
         df = get_ohlcv(ticker)
         if df is None: continue
-        for name, (cond, target, horizon, min_sample) in STRATEGIES.items():
+        for name, (cond, target, horizon, min_sample) in strategies.items():
             if check_today(df, cond):
                 hits, success, wr = backtest(df, cond, target, horizon)
                 if hits >= min_sample:
@@ -242,6 +276,7 @@ def run_screener():
                         'Win Rate': wr,
                         'Hit'     : success,
                         'Sample'  : hits,
+                        'Close'   : round(float(df['Close'].iloc[-1])),
                         'Tanggal' : datetime.now(WIB).strftime('%d/%m/%Y'),
                     })
 
@@ -251,19 +286,19 @@ def run_screener():
 
     # Simpan ke Sheets (opsional)
     if SHEETS_ENABLED:
-        save_to_sheets(df_result)
+        save_to_sheets(df_result, sheet_name)
 
     return df_result, tickers
 
-def save_to_sheets(df_result):
+def save_to_sheets(df_result, sheet_name):
     try:
         gc = get_sheets_client()
         sh = gc.open_by_key(SPREADSHEET_ID)
         try:
-            ws = sh.worksheet(SHEET_HASIL)
+            ws = sh.worksheet(sheet_name)
             ws.clear()
         except:
-            ws = sh.add_worksheet(title=SHEET_HASIL, rows=500, cols=10)
+            ws = sh.add_worksheet(title=sheet_name, rows=500, cols=10)
 
         if df_result.empty:
             ws.update(range_name='A1', values=[["Tidak ada sinyal hari ini."]])
@@ -272,14 +307,14 @@ def save_to_sheets(df_result):
             out['Win Rate'] = out['Win Rate'].map(lambda x: f"{x}%")
             ws.update(range_name='A1',
                       values=[list(out.columns)] + out.values.tolist())
-            ws.format('A1:F1', {'textFormat': {'bold': True}})
+            ws.format('A1:G1', {'textFormat': {'bold': True}})
     except Exception as e:
         print(f"Sheets error: {e}")
 
 # ── FORMAT PESAN TELEGRAM ────────────────────────────────────
-def format_message(df_result, tickers):
+def format_message(df_result, tickers, title="Screener IDX"):
     tanggal = datetime.now(WIB).strftime('%d %b %Y %H:%M WIB')
-    msg = f"📊 *Screener IDX — {tanggal}*\n"
+    msg = f"📊 *{title} — {tanggal}*\n"
     msg += f"Universe: {len(tickers)} saham\n\n"
 
     if df_result.empty:
@@ -288,6 +323,7 @@ def format_message(df_result, tickers):
 
     for _, row in df_result.iterrows():
         msg += f"*{row['Ticker']}* — {row['Strategi']}\n"
+        msg += f"  Close: {row['Close']:,}\n".replace(",", ".")
         msg += f"  Win Rate: {row['Win Rate']}% ({row['Hit']}/{row['Sample']})\n\n"
 
     if SHEETS_ENABLED:
@@ -307,21 +343,31 @@ def split_message(msg, limit=4000):
     return chunks
 
 # ── TELEGRAM HANDLER ────────────────────────────────────────
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ Screener sedang jalan... (~3-5 menit)")
+async def _run_and_reply(update, job, title, wait_msg):
+    await update.message.reply_text(wait_msg)
     try:
         loop = asyncio.get_running_loop()
-        df_result, tickers = await loop.run_in_executor(None, run_screener)
-        msg = format_message(df_result, tickers)
+        df_result, tickers = await loop.run_in_executor(None, job)
+        msg = format_message(df_result, tickers, title)
         for chunk in split_message(msg):
             await update.message.reply_text(chunk, parse_mode="Markdown",
                                             disable_web_page_preview=True)
     except Exception as e:
         await update.message.reply_text(f"❌ Error: {str(e)}")
 
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _run_and_reply(update, run_screener, "Momentum Harian",
+                         "⏳ Screener momentum sedang jalan... (~3-5 menit)")
+
+async def swing(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _run_and_reply(update, run_swing, "Swing",
+                         "⏳ Screener swing sedang jalan... (~3-5 menit)")
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/start — jalankan screener\n"
+        "/start — screener momentum harian (target 1 hari)\n"
+        "/swing — screener swing: Stoch Oversold, Golden Cross, "
+        "Buy on Weakness (target 5–20 hari)\n"
         "/help  — tampilkan bantuan ini"
     )
 
@@ -329,6 +375,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("swing", swing))
     app.add_handler(CommandHandler("help", help_cmd))
     print("🤖 Bot aktif...")
     app.run_polling()
