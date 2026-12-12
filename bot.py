@@ -10,11 +10,13 @@
 #    - TELEGRAM_TOKEN
 #    - SPREADSHEET_ID
 #    - GOOGLE_CREDENTIALS (isi dengan isi JSON key, satu baris)
+#    - MIN_WIN_RATE (opsional, default 30): sembunyikan sinyal di bawahnya
 #    SPREADSHEET_ID & GOOGLE_CREDENTIALS sekarang OPSIONAL: kalau kosong
 #    atau tidak valid, bot tetap jalan dan hasil hanya dikirim ke Telegram.
 # ============================================================
 
 import os
+import time
 import json
 import asyncio
 import numpy as np
@@ -34,6 +36,11 @@ WIB            = timezone(timedelta(hours=7))
 SHEET_HASIL    = "Hasil Screener"
 SHEET_SWING    = "Hasil Swing"
 HISTORY_PERIOD = "5y"   # cukup panjang untuk MA200 + backtest golden cross
+# Sinyal dengan win rate di bawah ini tidak ditampilkan (bisa diubah lewat env)
+MIN_WIN_RATE   = float(os.environ.get("MIN_WIN_RATE", "30"))
+# Jeda antar unduhan & percobaan ulang, supaya tidak ditolak Yahoo
+DOWNLOAD_DELAY = 0.5
+DOWNLOAD_RETRY = 3
 
 def _load_google_creds():
     raw = os.environ.get("GOOGLE_CREDENTIALS", "").strip()
@@ -56,19 +63,39 @@ def get_sheets_client():
 
 # ── HELPER ──────────────────────────────────────────────────
 def get_ohlcv(ticker, period=HISTORY_PERIOD):
-    try:
-        df = yf.download(f"{ticker}.JK", period=period, interval="1d",
-                         progress=False, auto_adjust=True)
-        if df.empty or len(df) < 10: return None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df[['Open','High','Low','Close','Volume']].copy()
-        df.dropna(inplace=True)
-        df.reset_index(drop=True, inplace=True)
-        return add_indicators(df)
-    except Exception as e:
-        print(f"Gagal ambil data {ticker}: {e}")
-        return None
+    # Coba beberapa kali dengan jeda makin lama; yfinance sering
+    # mengembalikan tabel kosong (bukan error) saat dibatasi Yahoo.
+    for attempt in range(1, DOWNLOAD_RETRY + 1):
+        try:
+            df = yf.download(f"{ticker}.JK", period=period, interval="1d",
+                             progress=False, auto_adjust=True)
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.get_level_values(0)
+                df = df[['Open','High','Low','Close','Volume']].copy()
+                df.dropna(inplace=True)
+                df.reset_index(drop=True, inplace=True)
+                if len(df) >= 10:
+                    return add_indicators(df)
+            err = "data kosong"
+        except Exception as e:
+            err = e
+        if attempt < DOWNLOAD_RETRY:
+            time.sleep(2 * attempt)
+    print(f"Gagal ambil data {ticker} setelah {DOWNLOAD_RETRY}x: {err}")
+    return None
+
+def fetch_all(tickers):
+    # Unduh sekali per saham per run; dipakai bersama oleh filter & backtest
+    data, failed = {}, []
+    for ticker in tickers:
+        df = get_ohlcv(ticker)
+        if df is None:
+            failed.append(ticker)
+        else:
+            data[ticker] = df
+        time.sleep(DOWNLOAD_DELAY)
+    return data, failed
 
 def add_indicators(df):
     # Stochastic slow (14, 3, 3)
@@ -227,58 +254,65 @@ LQ45 = [
     "PTPP","SMGR","TBIG","TLKM","TOWR","TPIA","UNTR","UNVR","WSKT","ACES"
 ]
 
-def build_ticker_list():
-    qualified = []
-    for ticker in LQ45:
-        try:
-            df = get_ohlcv(ticker, "1mo")
-            if df is None or len(df) < 5: continue
-            vol_today = df['Volume'].iloc[-1]
-            vol_avg   = df['Volume'].iloc[-21:-1].mean()
-            if vol_avg > 0 and vol_today >= 2 * vol_avg:
-                qualified.append(ticker)
-        except: continue
-    # filter gainers >= 3%
-    gainers = []
-    for ticker in qualified:
-        try:
-            df = get_ohlcv(ticker, "1mo")
-            if df is None or len(df) < 2: continue
-            gain = (df['Close'].iloc[-1]/df['Close'].iloc[-2]-1)*100
-            if gain >= 3.0: gainers.append(ticker)
-        except: continue
-    if len(gainers) >= 5: return gainers
-    if len(qualified) > 0: return qualified
-    return LQ45
+def build_ticker_list(data):
+    # Saring dari data yang sudah diunduh: volume >= 2x rata-rata 20 hari,
+    # lalu yang naik >= 3%. Kembalikan (daftar saham, keterangan).
+    qualified, gainers = [], []
+    for ticker, df in data.items():
+        if len(df) < 21: continue
+        vol_today = df['Volume'].iloc[-1]
+        vol_avg   = df['Volume'].iloc[-21:-1].mean()
+        if vol_avg > 0 and vol_today >= 2 * vol_avg:
+            qualified.append(ticker)
+            gain = (df['Close'].iloc[-1] / df['Close'].iloc[-2] - 1) * 100
+            if gain >= 3.0:
+                gainers.append(ticker)
+    if len(gainers) >= 5:
+        return gainers, f"{len(gainers)} saham volume ≥2x & naik ≥3%"
+    if qualified:
+        return qualified, (f"{len(qualified)} saham volume ≥2x; "
+                           f"yang juga naik ≥3% hanya {len(gainers)}")
+    return list(data), "tidak ada yang lolos filter volume, pakai seluruh LQ45"
 
 # ── CORE SCREENER ────────────────────────────────────────────
+# Strategi yang targetnya di hari yang sama: kalau bot dijalankan setelah
+# bursa tutup, hasil hari itu sudah terjadi, jadi bukan sinyal entry.
+INTRADAY = {"Gap Open", "Open Low Momentum"}
+
 def run_screener():
     # Momentum harian: universe hasil filter volume & gainer
-    return screen(build_ticker_list(), STRATEGIES, SHEET_HASIL)
+    data, failed = fetch_all(LQ45)
+    tickers, note = build_ticker_list(data)
+    return screen(data, tickers, note, failed, STRATEGIES, SHEET_HASIL)
 
 def run_swing():
     # Swing: seluruh LQ45 tanpa filter momentum
-    return screen(LQ45, SWING_STRATEGIES, SHEET_SWING)
+    data, failed = fetch_all(LQ45)
+    return screen(data, list(data), "seluruh LQ45, tanpa filter momentum",
+                  failed, SWING_STRATEGIES, SHEET_SWING)
 
-def screen(tickers, strategies, sheet_name):
-    results = []
+def screen(data, tickers, note, failed, strategies, sheet_name):
+    results, hidden = [], 0
 
     for ticker in tickers:
-        df = get_ohlcv(ticker)
-        if df is None: continue
+        df = data[ticker]
         for name, (cond, target, horizon, min_sample) in strategies.items():
             if check_today(df, cond):
                 hits, success, wr = backtest(df, cond, target, horizon)
-                if hits >= min_sample:
-                    results.append({
-                        'Ticker'  : ticker,
-                        'Strategi': name,
-                        'Win Rate': wr,
-                        'Hit'     : success,
-                        'Sample'  : hits,
-                        'Close'   : round(float(df['Close'].iloc[-1])),
-                        'Tanggal' : datetime.now(WIB).strftime('%d/%m/%Y'),
-                    })
+                if hits < min_sample:
+                    continue
+                if wr < MIN_WIN_RATE:
+                    hidden += 1
+                    continue
+                results.append({
+                    'Ticker'  : ticker,
+                    'Strategi': name + (" (intraday)" if name in INTRADAY else ""),
+                    'Win Rate': wr,
+                    'Hit'     : success,
+                    'Sample'  : hits,
+                    'Close'   : round(float(df['Close'].iloc[-1])),
+                    'Tanggal' : datetime.now(WIB).strftime('%d/%m/%Y'),
+                })
 
     df_result = pd.DataFrame(results)
     if not df_result.empty:
@@ -288,7 +322,8 @@ def screen(tickers, strategies, sheet_name):
     if SHEETS_ENABLED:
         save_to_sheets(df_result, sheet_name)
 
-    return df_result, tickers
+    info = {'n': len(tickers), 'note': note, 'failed': failed, 'hidden': hidden}
+    return df_result, info
 
 def save_to_sheets(df_result, sheet_name):
     try:
@@ -312,22 +347,31 @@ def save_to_sheets(df_result, sheet_name):
         print(f"Sheets error: {e}")
 
 # ── FORMAT PESAN TELEGRAM ────────────────────────────────────
-def format_message(df_result, tickers, title="Screener IDX"):
+def format_message(df_result, info, title="Screener IDX"):
     tanggal = datetime.now(WIB).strftime('%d %b %Y %H:%M WIB')
     msg = f"📊 *{title} — {tanggal}*\n"
-    msg += f"Universe: {len(tickers)} saham\n\n"
+    msg += f"Universe: {info['n']} saham ({info['note']})\n"
+    if info['failed']:
+        msg += (f"⚠️ Gagal unduh {len(info['failed'])} saham: "
+                f"{', '.join(info['failed'])}\n")
+    msg += "\n"
 
     if df_result.empty:
-        msg += "📭 Tidak ada sinyal hari ini."
-        return msg
+        msg += f"📭 Tidak ada sinyal dengan win rate ≥ {MIN_WIN_RATE:g}%."
+    else:
+        for _, row in df_result.iterrows():
+            msg += f"*{row['Ticker']}* — {row['Strategi']}\n"
+            msg += f"  Close: {row['Close']:,}\n".replace(",", ".")
+            msg += f"  Win Rate: {row['Win Rate']}% ({row['Hit']}/{row['Sample']})\n\n"
+        if df_result['Strategi'].str.contains("intraday").any():
+            msg += ("⏱ _intraday_: target di hari yang sama. Kalau dijalankan "
+                    "setelah bursa tutup, hasilnya sudah terjadi — bukan sinyal entry.")
 
-    for _, row in df_result.iterrows():
-        msg += f"*{row['Ticker']}* — {row['Strategi']}\n"
-        msg += f"  Close: {row['Close']:,}\n".replace(",", ".")
-        msg += f"  Win Rate: {row['Win Rate']}% ({row['Hit']}/{row['Sample']})\n\n"
-
+    if info['hidden']:
+        msg += (f"\n\n🙈 {info['hidden']} sinyal lain disembunyikan "
+                f"(win rate < {MIN_WIN_RATE:g}%).")
     if SHEETS_ENABLED:
-        msg += f"📝 Detail → [Buka Sheets](https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID})"
+        msg += f"\n\n📝 Detail → [Buka Sheets](https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID})"
     return msg
 
 def split_message(msg, limit=4000):
@@ -347,8 +391,8 @@ async def _run_and_reply(update, job, title, wait_msg):
     await update.message.reply_text(wait_msg)
     try:
         loop = asyncio.get_running_loop()
-        df_result, tickers = await loop.run_in_executor(None, job)
-        msg = format_message(df_result, tickers, title)
+        df_result, info = await loop.run_in_executor(None, job)
+        msg = format_message(df_result, info, title)
         for chunk in split_message(msg):
             await update.message.reply_text(chunk, parse_mode="Markdown",
                                             disable_web_page_preview=True)
@@ -357,11 +401,11 @@ async def _run_and_reply(update, job, title, wait_msg):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _run_and_reply(update, run_screener, "Momentum Harian",
-                         "⏳ Screener momentum sedang jalan... (~3-5 menit)")
+                         "⏳ Screener momentum sedang jalan... (~3-6 menit)")
 
 async def swing(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _run_and_reply(update, run_swing, "Swing",
-                         "⏳ Screener swing sedang jalan... (~3-5 menit)")
+                         "⏳ Screener swing sedang jalan... (~3-6 menit)")
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
