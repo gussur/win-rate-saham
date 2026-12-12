@@ -19,6 +19,7 @@ import os
 import time
 import json
 import asyncio
+import traceback
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -26,6 +27,7 @@ import gspread
 
 from google.oauth2.service_account import Credentials
 from telegram import Update
+from telegram.error import Conflict, NetworkError
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 from datetime import datetime, timezone, timedelta
 
@@ -415,11 +417,48 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help  — tampilkan bantuan ini"
     )
 
+# ── PENANGANAN ERROR ────────────────────────────────────────
+_conflict_count = 0
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    global _conflict_count
+    err = context.error
+
+    if isinstance(err, Conflict):
+        # Ada instance lain dengan token yang sama. Wajar beberapa detik
+        # saat deploy (container lama belum mati); kalau terus berulang,
+        # berarti ada bot lain yang benar-benar masih jalan.
+        _conflict_count += 1
+        if _conflict_count <= 3:
+            print(f"⚠️ Conflict #{_conflict_count}: ada instance bot lain "
+                  "(wajar sesaat saat deploy).")
+        elif _conflict_count % 20 == 0:
+            print(f"⚠️ Conflict masih terjadi ({_conflict_count}x): kemungkinan "
+                  "ada bot lain dengan TELEGRAM_TOKEN yang sama. Matikan yang lain.")
+        return
+
+    if isinstance(err, NetworkError):
+        # Gangguan jaringan sementara; library akan mencoba lagi sendiri
+        print(f"⚠️ Gangguan jaringan Telegram: {err}")
+        return
+
+    # Error lain: catat lengkap supaya bisa ditelusuri
+    print("❌ Error tak terduga:")
+    traceback.print_exception(type(err), err, err.__traceback__)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(f"❌ Error: {err}")
+        except Exception:
+            pass
+
 # ── MAIN ────────────────────────────────────────────────────
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("swing", swing))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_error_handler(on_error)
     print("🤖 Bot aktif...")
-    app.run_polling()
+    # Abaikan perintah yang menumpuk selama bot mati, supaya screener
+    # tidak langsung jalan berkali-kali begitu bot hidup lagi.
+    app.run_polling(drop_pending_updates=True)
